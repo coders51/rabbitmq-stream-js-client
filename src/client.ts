@@ -402,6 +402,7 @@ export class Client {
       creditPolicy,
       filter,
       consumerUpdateListener,
+      connectionClosedListener,
     }: DeclareSuperStreamConsumerParams,
     handle: SuperStreamConsumerFunc
   ): Promise<SuperConsumer> {
@@ -415,6 +416,7 @@ export class Client {
       creditPolicy,
       filter,
       consumerUpdateListener,
+      connectionClosedListener,
     })
   }
 
@@ -438,9 +440,10 @@ export class Client {
       filter,
       routingCacheSize,
       routingCache,
+      connectionClosedListener,
     }: DeclareSuperStreamPublisherParams,
     keyExtractor?: MessageKeyExtractorFunction
-  ): Promise<SuperPublisher> {
+  ): Promise<SuperStreamPublisher> {
     return SuperStreamPublisher.create({
       locator: this,
       superStream: superStream,
@@ -450,6 +453,7 @@ export class Client {
       filter,
       routingCacheSize,
       routingCache,
+      connectionClosedListener,
     })
   }
 
@@ -1095,6 +1099,12 @@ export interface DeclareSuperStreamPublisherParams {
    * Overrides the built-in LRU cache and `routingCacheSize`.
    */
   routingCache?: SimpleStringCache
+
+  /**
+   * Called when the connection of a partition publisher closes unexpectedly.
+   * Partition publishers use their own connections, so the client-level `connection_closed` listener does not cover them.
+   */
+  connectionClosedListener?: ConnectionClosedListener
 }
 
 /**
@@ -1136,6 +1146,11 @@ export interface DeclareSuperStreamConsumerParams {
   creditPolicy?: ConsumerCreditPolicy
   filter?: ConsumerFilter
   consumerUpdateListener?: ConsumerUpdateListener
+  /**
+   * Called when the connection of a partition consumer closes unexpectedly.
+   * Partition consumers use their own connections, so the client-level `connection_closed` listener does not cover them.
+   */
+  connectionClosedListener?: ConnectionClosedListener
 }
 
 export interface SubscribeParams {
