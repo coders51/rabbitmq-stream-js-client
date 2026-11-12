@@ -54,6 +54,20 @@ export interface Consumer {
   storeOffset(offsetValue?: bigint): Promise<void>
 
   /**
+   * Whether the broker delivers messages to this consumer.
+   *
+   * @see activeSignal for a signal that aborts when the consumer stops being active
+   */
+  isActive(): boolean
+
+  /**
+   * Aborts when this consumer stops being active. A new signal is generated each time the consumer becomes active.
+   *
+   * @see isActive for checking if the consumer is currently active
+   */
+  readonly activeSignal: AbortSignal
+
+  /**
    * Get the saved offset on the server
    *
    * @returns {bigint} The value of the stream offset
@@ -132,6 +146,7 @@ export class StreamConsumer implements Consumer {
   private creditsHandler: ConsumerCreditPolicy
   private consumerHandle: ConsumerFunc
   private closed: boolean
+  private activation: AbortController
   private onClosed?: (consumer: StreamConsumer) => void
   private logger: Logger
   private singleActive: boolean = false
@@ -168,12 +183,36 @@ export class StreamConsumer implements Consumer {
     this.singleActive = params.singleActive ?? false
     this.logger = params.logger
     this.onClosed = params.onClosed
+    this.activation = new AbortController()
+    // A single active consumer is made active by the broker, before it delivers anything to it
+    if (this.singleActive) this.activation.abort()
+  }
+
+  public isActive(): boolean {
+    return !this.activation.signal.aborted
+  }
+
+  public get activeSignal(): AbortSignal {
+    return this.activation.signal
+  }
+
+  /**
+   * Called by the client when the broker changes whether this consumer is the active one, and when the connection status changes
+   */
+  setActive(active: boolean): void {
+    if (this.closed || active === this.isActive()) return
+    if (active) {
+      this.activation = new AbortController()
+    } else {
+      this.activation.abort()
+    }
   }
 
   // Like the .NET client: a failed unsubscribe is logged and the consumer is closed anyway
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true // from now on, deliveries for this consumer are ignored
+    this.activation.abort()
     try {
       await this.connection.unsubscribe(this.consumerId)
     } catch (e) {
@@ -188,6 +227,7 @@ export class StreamConsumer implements Consumer {
   async automaticClose(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.activation.abort()
     await this.pool.releaseConnection(this.connection, false)
     this.connection.freeConsumerId(this.consumerId)
   }
