@@ -95,6 +95,16 @@ export interface Message {
   messageAnnotations?: MessageAnnotations
   amqpValue?: string
   offset?: bigint
+  /**
+   * Timestamp of the chunk that contained the message, in milliseconds since the epoch, as set by the broker.
+   * Only set on consumed messages.
+   */
+  readonly chunkTimestamp?: bigint
+  /**
+   * Offset of the first message of the chunk that contained the message.
+   * Only set on consumed messages.
+   */
+  readonly chunkFirstOffset?: bigint
 }
 
 /**

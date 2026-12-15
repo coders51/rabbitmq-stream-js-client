@@ -85,6 +85,28 @@ describe("consume a batch of messages", () => {
     }, 10000)
   }).timeout(10000)
 
+  it("consume a batch of messages with compression - each received message has its own offset and the chunk info", async () => {
+    const receivedMessages: Message[] = []
+    consumer = await client.declareConsumer({ stream: streamName, offset: Offset.first() }, (m: Message) => {
+      receivedMessages.push(m)
+    })
+    const before = BigInt(Date.now())
+    await publisher.send(Buffer.from("single"))
+    await publisher.sendSubEntries(
+      range(3).map((_, i) => ({ content: Buffer.from(`Ciao${i}`) })),
+      CompressionType.Gzip
+    )
+
+    await eventually(async () => {
+      expect(receivedMessages.length).eql(4)
+    }, 10000)
+    expect(receivedMessages.map((m) => m.offset)).eql([0n, 1n, 2n, 3n])
+    for (const m of receivedMessages) {
+      expect(m.chunkTimestamp! >= before - 5000n && m.chunkTimestamp! <= BigInt(Date.now()) + 5000n).eql(true)
+      expect(m.chunkFirstOffset! <= m.offset!).eql(true)
+    }
+  }).timeout(10000)
+
   it("consuming a batch of messages with compression should not raise error", async () => {
     const receivedMessages = []
     consumer = await client.declareConsumer({ stream: streamName, offset: Offset.first() }, (m: Message) => {
