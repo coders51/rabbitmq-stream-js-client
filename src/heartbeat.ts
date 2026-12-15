@@ -62,7 +62,6 @@ export class Heartbeat {
     if (noMessagesSentFor >= this.interval - this.SEND_TOLERANCE_MS) {
       const sent = await this.sendHeartbeat()
       if (!sent) {
-        // The socket is gone: don't keep timers alive. A new connection setup starts the heartbeat again.
         this.stop()
         return
       }
