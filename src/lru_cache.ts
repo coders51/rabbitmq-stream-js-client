@@ -1,7 +1,7 @@
 import { SimpleStringCache } from "./cache"
 
 export class LruCache implements SimpleStringCache {
-  private entries: Map<string, string> = new Map()
+  private readonly entries = new Map<string, string>()
   private readonly maxSize: number
 
   /**
@@ -11,7 +11,7 @@ export class LruCache implements SimpleStringCache {
    * @throws RangeError when maxSize is negative or NaN
    */
   constructor(maxSize: number) {
-    if (!(maxSize >= 0)) {
+    if (Number.isNaN(maxSize) || maxSize < 0) {
       throw new RangeError(`LruCache maxSize must be a number >= 0 (or Infinity), received ${maxSize}`)
     }
     this.maxSize = Math.floor(maxSize)
@@ -23,21 +23,42 @@ export class LruCache implements SimpleStringCache {
 
   get(key: string): string | undefined {
     const value = this.entries.get(key)
-    if (value === undefined) return undefined
-    if (this.maxSize === Infinity) return value // unbounded: no eviction, so no need to track recency
-    // Map iterates in insertion order: re-insert to mark as most recently used
-    this.entries.delete(key)
-    this.entries.set(key, value)
+    if (value !== undefined && this.isBounded()) {
+      this.markAsMostRecentlyUsed(key, value)
+    }
     return value
   }
 
   set(key: string, value: string): void {
-    if (this.maxSize === 0) return // disabled
+    if (this.isDisabled()) return
+
+    this.markAsMostRecentlyUsed(key, value)
+    if (this.isOverCapacity()) {
+      this.evictLeastRecentlyUsed()
+    }
+  }
+
+  private isDisabled(): boolean {
+    return this.maxSize === 0
+  }
+
+  private isBounded(): boolean {
+    return this.maxSize !== Infinity
+  }
+
+  private isOverCapacity(): boolean {
+    return this.entries.size > this.maxSize
+  }
+
+  private markAsMostRecentlyUsed(key: string, value: string): void {
     this.entries.delete(key)
     this.entries.set(key, value)
-    if (this.entries.size > this.maxSize) {
-      const oldest = this.entries.keys().next()
-      if (!oldest.done) this.entries.delete(oldest.value)
+  }
+
+  private evictLeastRecentlyUsed(): void {
+    const [leastRecentlyUsedKey] = this.entries.keys()
+    if (leastRecentlyUsedKey !== undefined) {
+      this.entries.delete(leastRecentlyUsedKey)
     }
   }
 }

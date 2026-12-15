@@ -8,6 +8,7 @@ import { Rabbit } from "../support/rabbit"
 import { eventually, expectToThrowAsync, password, username, wait } from "../support/util"
 import { CompressionType } from "../../src/compression"
 import { range } from "../../src/util"
+import { murmur32 } from "../../src/hash/murmur32"
 
 chaiUse(spies)
 
@@ -292,6 +293,41 @@ describe("super stream publisher", () => {
       sandbox.restore()
     }
   })
+
+  it("hash routing strategy - the routing cache is never used", async () => {
+    const routingKey = "hello"
+    const hashPartition = `${superStreamName}-${murmur32(routingKey) % noOfPartitions}`
+    const poisonedPartition = range(noOfPartitions)
+      .map((i) => `${superStreamName}-${i}`)
+      .find((p) => p !== hashPartition)!
+    const cache = {
+      get: (_key: string): string | undefined => poisonedPartition,
+      set: (_key: string, _value: string) => undefined,
+    }
+    const sandbox = spy.sandbox()
+    try {
+      sandbox.on(cache, ["get", "set"])
+      sandbox.on(client, "routeQuery")
+      const publisher = await client.declareSuperStreamPublisher({
+        superStream: superStreamName,
+        routingStrategy: "hash",
+        routingCache: cache,
+      })
+
+      await publisher.send(Buffer.from("first"), { routingKey })
+      await publisher.send(Buffer.from("second"), { routingKey })
+
+      expect(cache.get).to.not.have.been.called()
+      expect(cache.set).to.not.have.been.called()
+      expect(client.routeQuery).to.not.have.been.called()
+      await eventually(async () => {
+        expect((await rabbit.getQueueInfo(hashPartition)).messages).to.eql(2)
+        expect((await rabbit.getQueueInfo(poisonedPartition)).messages).to.eql(0)
+      }, 10000)
+    } finally {
+      sandbox.restore()
+    }
+  }).timeout(12000)
 
   it("superstream publishing with key routing strategy - the routingKey is not an existing bindingKey for the superstream", async () => {
     const messages: Message[] = []
