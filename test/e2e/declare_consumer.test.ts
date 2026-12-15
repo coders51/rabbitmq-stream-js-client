@@ -300,6 +300,26 @@ describe("declare consumer", () => {
     await eventually(() => expect(messages).eql([Buffer.from("hello"), Buffer.from("world"), Buffer.from("world")]))
   }).timeout(10000)
 
+  it("declaring a consumer on an existing stream - the consumer should receive the chunk timestamp and chunk first offset", async () => {
+    const messages: Message[] = []
+    const before = BigInt(Date.now())
+    await publisher.send(Buffer.from("hello"))
+    await publisher.send(Buffer.from("world"))
+
+    await client.declareConsumer({ stream: streamName, offset: Offset.first() }, (message: Message) => {
+      messages.push(message)
+    })
+
+    await eventually(() => expect(messages).lengthOf(2))
+    const after = BigInt(Date.now())
+    for (const message of messages) {
+      expect(message.chunkTimestamp).not.undefined
+      expect(message.chunkTimestamp! >= before - 5000n && message.chunkTimestamp! <= after + 5000n).eql(true)
+      expect(message.chunkFirstOffset).not.undefined
+      expect(message.chunkFirstOffset! <= message.offset!).eql(true)
+    }
+  }).timeout(10000)
+
   it(`consume a lot of messages`, async () => {
     const receivedMessages: Buffer[] = []
     await client.declareConsumer({ stream: streamName, offset: Offset.next() }, (message: Message) => {

@@ -239,15 +239,20 @@ function decodeDeliverResponse(
   }
   logger.debug(inspect(data))
 
-  if (messageType === 0) {
-    dataResponse.rewind(1) // if not a sub entry, the messageType is part of the message
-    for (let i = 0; i < numEntries; i++) {
-      messages.push(decodeMessage(dataResponse, chunkFirstOffset + BigInt(i)))
+  dataResponse.rewind(1) // the first entry type is read again below, as part of the entry
+  const chunkInfo: ChunkInfo = { chunkTimestamp: timestamp, chunkFirstOffset }
+  let recordOffset = chunkFirstOffset
+  for (let i = 0; i < numEntries; i++) {
+    const entryType = dataResponse.readUInt8()
+    dataResponse.rewind(1)
+    if ((entryType & 0x80) === 0) {
+      messages.push(decodeMessage(dataResponse, recordOffset, chunkInfo))
+      recordOffset++
+    } else {
+      const subEntryMessages = decodeSubEntries(dataResponse, getCompressionBy, logger, recordOffset, chunkInfo)
+      messages.push(...subEntryMessages)
+      recordOffset += BigInt(subEntryMessages.length)
     }
-  } else {
-    const compressionType = (messageType & 0x70) >> 4
-    const compression = getCompressionBy(compressionType)
-    messages.push(...decodeSubEntries(dataResponse, compression, logger))
   }
 
   return { subscriptionId, committedChunkId, messages }
@@ -255,7 +260,12 @@ function decodeDeliverResponse(
 
 const EmptyBuffer = Buffer.from("")
 
-function decodeMessage(dataResponse: DataReader, offset: bigint): Message {
+interface ChunkInfo {
+  chunkTimestamp: bigint
+  chunkFirstOffset: bigint
+}
+
+function decodeMessage(dataResponse: DataReader, offset: bigint, chunkInfo: ChunkInfo): Message {
   const messageLength = dataResponse.readUInt32()
   const startFrom = dataResponse.position()
 
@@ -291,11 +301,29 @@ function decodeMessage(dataResponse: DataReader, offset: bigint): Message {
     }
   }
 
-  return { content, messageProperties, messageHeader, applicationProperties, amqpValue, messageAnnotations, offset }
+  return {
+    content,
+    messageProperties,
+    messageHeader,
+    applicationProperties,
+    amqpValue,
+    messageAnnotations,
+    offset,
+    chunkTimestamp: chunkInfo.chunkTimestamp,
+    chunkFirstOffset: chunkInfo.chunkFirstOffset,
+  }
 }
 
-function decodeSubEntries(dataResponse: DataReader, compression: Compression, logger: Logger): Message[] {
+function decodeSubEntries(
+  dataResponse: DataReader,
+  getCompressionBy: (type: CompressionType) => Compression,
+  logger: Logger,
+  firstOffset: bigint,
+  chunkInfo: ChunkInfo
+): Message[] {
   const decodedMessages: Message[] = []
+  const entryType = dataResponse.readUInt8()
+  const compression = getCompressionBy((entryType & 0x70) >> 4)
   const noOfRecords = dataResponse.readUInt16()
   const uncompressedLength = dataResponse.readUInt32()
   const compressedLength = dataResponse.readUInt32()
@@ -304,7 +332,7 @@ function decodeSubEntries(dataResponse: DataReader, compression: Compression, lo
     `Decoding sub entries, uncompressed length is ${uncompressedLength} while actual length is ${compressedLength}`
   )
   for (let i = 0; i < noOfRecords; i++) {
-    const entry: Message = decodeMessage(decompressedData, BigInt(i))
+    const entry: Message = decodeMessage(decompressedData, firstOffset + BigInt(i), chunkInfo)
     decodedMessages.push(entry)
   }
   return decodedMessages

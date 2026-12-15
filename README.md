@@ -223,6 +223,9 @@ const consumerOptions = { stream: "stream-name", offset: Offset.next() }
 
 const consumer = await client.declareConsumer(consumerOptions, (message: Message) => {
   console.log(message.content) // it's a Buffer
+  console.log(message.offset) // the offset of the message in the stream, a bigint
+  console.log(message.chunkTimestamp) // when the broker stored the chunk holding the message, in ms since the epoch, a bigint
+  console.log(message.chunkFirstOffset) // the offset of the first message of that chunk, a bigint
 })
 
 // declareConsumer works even with sub batch entry publishing and compression
