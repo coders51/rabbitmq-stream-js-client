@@ -24,7 +24,6 @@ import { BufferSizeSettings } from "./requests/request"
 import { RouteQuery } from "./requests/route_query"
 import { StreamStatsRequest } from "./requests/stream_stats_request"
 import { Offset, SubscribeRequest } from "./requests/subscribe_request"
-import { UnsubscribeRequest } from "./requests/unsubscribe_request"
 import { MetadataUpdateListener } from "./response_decoder"
 import { ConsumerUpdateQuery } from "./responses/consumer_update_query"
 import { CreateStreamResponse } from "./responses/create_stream_response"
@@ -40,10 +39,9 @@ import { PartitionsResponse } from "./responses/partitions_response"
 import { RouteResponse } from "./responses/route_response"
 import { StreamStatsResponse } from "./responses/stream_stats_response"
 import { SubscribeResponse } from "./responses/subscribe_response"
-import { UnsubscribeResponse } from "./responses/unsubscribe_response"
 import { SuperConsumer, SuperStreamConsumer, SuperStreamConsumerFunc } from "./super_stream_consumer"
 import { MessageKeyExtractorFunction, SuperPublisher, SuperStreamPublisher } from "./super_stream_publisher"
-import { DEFAULT_FRAME_MAX, REQUIRED_MANAGEMENT_VERSION, ResponseCode, sample, wait } from "./util"
+import { DEFAULT_FRAME_MAX, REQUIRED_MANAGEMENT_VERSION, sample, wait } from "./util"
 import { ConsumerCreditPolicy, CreditRequestWrapper, defaultCreditPolicy } from "./consumer_credit_policy"
 import { PublishConfirmResponse } from "./responses/publish_confirm_response"
 import { PublishErrorResponse } from "./responses/publish_error_response"
@@ -117,7 +115,6 @@ type DeliverData = {
 export class Client {
   public readonly id: string = randomUUID()
   private consumers = new Map<string, ConsumerMappedValue>()
-  private readonly consumersClosing = new Map<StreamConsumer, Promise<boolean>>()
   private publishers = new Map<string, PublisherMappedValue>()
   private compressions = new Map<CompressionType, Compression>()
   private locatorConnection: Connection
@@ -351,6 +348,11 @@ export class Client {
         creditPolicy: params.creditPolicy,
         singleActive: params.singleActive,
         consumerUpdateListener: params.consumerUpdateListener,
+        logger: this.logger,
+        onClosed: (c) => {
+          this.consumers.delete(c.extendedId)
+          this.logger.info(`Closed consumer with id: ${c.extendedId}`)
+        },
       },
       params.filter
     )
@@ -358,19 +360,7 @@ export class Client {
       if (params.connectionClosedListener) {
         params.connectionClosedListener(false)
       }
-      try {
-        await this.closeConsumer(consumer.extendedId)
-      } catch (e) {
-        this.logger.error(`Error while automatically closing consumer ${consumer.extendedId}: ${inspect(e)}`)
-      }
-    })
-    consumer.setCloseHandler(async () => {
-      // compare instances: ids are recycled, so the id may belong to another consumer by now
-      if (this.consumers.get(consumer.extendedId)?.consumer === consumer) {
-        await this.closeConsumer(consumer.extendedId)
-      } else {
-        await consumer.closeInternal()
-      }
+      await consumer.close()
     })
     this.consumers.set(consumer.extendedId, { connection, consumer, params })
     await this.declareConsumerOnConnection(params, consumerId, connection, superStreamConsumer?.superStream)
@@ -387,24 +377,7 @@ export class Client {
       throw new Error(`Consumer with id: ${extendedConsumerId} does not exist`)
     }
 
-    const inProgress = this.consumersClosing.get(activeConsumer.consumer)
-    if (inProgress) return inProgress
-    const closing = this.unsubscribeAndClose(activeConsumer, extendedConsumerId).finally(() => {
-      this.consumersClosing.delete(activeConsumer.consumer)
-    })
-    this.consumersClosing.set(activeConsumer.consumer, closing)
-    return closing
-  }
-
-  private async unsubscribeAndClose(activeConsumer: ConsumerMappedValue, extendedConsumerId: string) {
-    const consumerId = extractConsumerId(extendedConsumerId)
-    const { streamInfos } = await this.locatorConnection.sendAndWait<MetadataResponse>(
-      new MetadataRequest({ streams: [activeConsumer.consumer.streamName] })
-    )
-    if (streamInfos.length > 0 && streamExists(streamInfos[0])) {
-      await this.unsubscribe(activeConsumer.connection, consumerId)
-    }
-    await this.closing(activeConsumer.consumer, extendedConsumerId)
+    await activeConsumer.consumer.close()
     return true
   }
 
@@ -478,7 +451,7 @@ export class Client {
   }
 
   private async closeAllConsumers() {
-    await Promise.all([...this.consumers.values()].map(({ consumer }) => consumer.closeInternal()))
+    await Promise.all([...this.consumers.values()].map(({ consumer }) => consumer.close()))
     this.consumers = new Map<string, ConsumerMappedValue>()
   }
 
@@ -977,20 +950,6 @@ export class Client {
     return Connection.connect({ ...connectionParams, hostname: chosenNode.host, port: chosenNode.port }, this.logger)
   }
 
-  private async unsubscribe(connection: Connection, consumerId: number) {
-    const res = await connection.sendAndWait<UnsubscribeResponse>(new UnsubscribeRequest(consumerId))
-    if (!res.ok) {
-      throw new Error(`Unsubscribe command returned error with code ${res.code} - ${errorMessageOf(res.code)}`)
-    }
-    return res
-  }
-
-  private async closing(consumer: StreamConsumer, extendedConsumerId: string) {
-    await consumer.closeInternal()
-    this.consumers.delete(extendedConsumerId)
-    this.logger.info(`Closed consumer with id: ${extendedConsumerId}`)
-  }
-
   /**
    * Create and connect a new Client instance
    *
@@ -1264,19 +1223,8 @@ const computeMaxAttempts = (metadata: { leader?: Broker; replicas?: Broker[] }):
   return Math.pow(2 + (metadata.leader ? 1 : 0) + (metadata.replicas?.length ?? 0), 2)
 }
 
-const extractConsumerId = (extendedConsumerId: string) => {
-  return parseInt(extendedConsumerId.split("@").shift() ?? "0")
-}
-
 const extractPublisherId = (extendedPublisherId: string) => {
   return parseInt(extendedPublisherId.split("@").shift() ?? "0")
 }
 
 const getVhostOrDefault = (vhost: string) => vhost ?? "/"
-
-const streamExists = (streamInfo: StreamMetadata): boolean => {
-  return (
-    streamInfo.responseCode !== ResponseCode.StreamDoesNotExist &&
-    streamInfo.responseCode !== ResponseCode.SubscriptionIdDoesNotExist
-  )
-}

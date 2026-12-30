@@ -1,9 +1,11 @@
 import { ConsumerFilter } from "./client"
 import { ConnectionInfo, Connection } from "./connection"
 import { ConnectionPool } from "./connection_pool"
+import { Logger } from "./logger"
 import { ConsumerCreditPolicy, defaultCreditPolicy } from "./consumer_credit_policy"
 import { Message } from "./publisher"
 import { Offset } from "./requests/subscribe_request"
+import { inspect } from "util"
 
 /**
  * Message handler function for processing consumed messages
@@ -39,7 +41,7 @@ export const computeExtendedConsumerId = (consumerId: number, connectionId: stri
 export interface Consumer {
   /**
    * Close the consumer: unsubscribe it from the stream, remove it from the client and release its connection.
-   * Calling it again, or while it is already closing, has no further effect.
+   * It always completes, even if the server cannot be reached; calling it again has no further effect.
    */
   close(): Promise<void>
 
@@ -130,8 +132,8 @@ export class StreamConsumer implements Consumer {
   private creditsHandler: ConsumerCreditPolicy
   private consumerHandle: ConsumerFunc
   private closed: boolean
-  private closing?: Promise<void>
-  private closeHandler?: () => Promise<void>
+  private onClosed?: (consumer: StreamConsumer) => void
+  private logger: Logger
   private singleActive: boolean = false
 
   constructor(
@@ -147,6 +149,8 @@ export class StreamConsumer implements Consumer {
       creditPolicy?: ConsumerCreditPolicy
       singleActive?: boolean
       consumerUpdateListener?: ConsumerUpdateListener
+      logger: Logger
+      onClosed?: (consumer: StreamConsumer) => void
     },
     readonly filter?: ConsumerFilter
   ) {
@@ -162,32 +166,21 @@ export class StreamConsumer implements Consumer {
     this.consumerUpdateListener = params.consumerUpdateListener
     this.closed = false
     this.singleActive = params.singleActive ?? false
+    this.logger = params.logger
+    this.onClosed = params.onClosed
   }
 
-  /**
-   * Set by the client that created the consumer, so that `close` goes through the client: it unsubscribes the
-   * consumer and removes it from the client's registry. Without it, `close` only releases the consumer locally.
-   */
-  setCloseHandler(handler: () => Promise<void>): void {
-    this.closeHandler = handler
-  }
-
+  // Like the .NET client: a failed unsubscribe is logged and the consumer is closed anyway
   async close(): Promise<void> {
-    if (this.closing) return this.closing
     if (this.closed) return
-    this.closing = (this.closeHandler ? this.closeHandler() : this.closeInternal()).finally(() => {
-      this.closing = undefined
-    })
-    return this.closing
-  }
-
-  /**
-   * Marks the consumer closed and releases its connection. It does not unsubscribe the consumer or remove it
-   * from the client: use `close` for that. The client calls it as the last step of closing a consumer.
-   */
-  async closeInternal(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
+    this.closed = true // from now on, deliveries for this consumer are ignored
+    try {
+      await this.connection.unsubscribe(this.consumerId)
+    } catch (e) {
+      this.logger.warn(`Unsubscribe failed for consumer ${this.extendedId}, closing it anyway: ${inspect(e)}`)
+    }
+    // leave the client's registry before the id is freed, so the id cannot be reused while still registered
+    if (this.onClosed) this.onClosed(this)
     await this.pool.releaseConnection(this.connection, true)
     this.connection.freeConsumerId(this.consumerId)
   }

@@ -43,8 +43,15 @@ describe("Close failures", () => {
   const createPublisher = () =>
     new StreamPublisher(pool, { connection, stream: "s", publisherId: 0, maxFrameSize: 0, logger }, 0n)
 
-  const createConsumer = () =>
-    new StreamConsumer(pool, () => undefined, { connection, stream: "s", consumerId: 0, offset: Offset.first() })
+  const createConsumer = (onClosed?: (c: StreamConsumer) => void) =>
+    new StreamConsumer(pool, () => undefined, {
+      connection,
+      stream: "s",
+      consumerId: 0,
+      offset: Offset.first(),
+      logger,
+      onClosed,
+    })
 
   describe("close", () => {
     it("publisher releases the connection even if flush fails", async () => {
@@ -83,78 +90,18 @@ describe("Close failures", () => {
 
       expect(connection.refCount).eql(0)
     })
-  })
 
-  describe("close with a close handler", () => {
-    it("goes through the handler, which finishes by releasing the consumer locally", async () => {
-      connection.incrRefCount()
-      const consumer = createConsumer()
-      const handler = spy(async () => {
-        await consumer.closeInternal()
+    it("consumer is closed and released even if unsubscribe fails", async () => {
+      sandbox.on(connection, "unsubscribe", async () => {
+        throw new Error("unsubscribe failed")
       })
-      consumer.setCloseHandler(handler)
-
-      await consumer.close()
-
-      expect(handler).to.have.been.called.once
-      expect(connection.refCount).eql(1)
-    })
-
-    it("concurrent calls share one handler call", async () => {
-      const consumer = createConsumer()
-      const handler = spy(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        await consumer.closeInternal()
-      })
-      consumer.setCloseHandler(handler)
+      const onClosed = spy()
+      const consumer = createConsumer(onClosed)
 
       await Promise.all([consumer.close(), consumer.close()])
       await consumer.close()
 
-      expect(handler).to.have.been.called.once
-    })
-
-    it("a call that joins a close in progress waits for it to finish, even once the consumer is marked closed", async () => {
-      const consumer = createConsumer()
-      let finishHandler!: () => void
-      const handler = spy(async () => {
-        await consumer.closeInternal()
-        await new Promise<void>((resolve) => {
-          finishHandler = resolve
-        })
-      })
-      consumer.setCloseHandler(handler)
-      const first = consumer.close()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-
-      let joined = false
-      const second = consumer.close().then(() => {
-        joined = true
-      })
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(joined).eql(false)
-
-      finishHandler()
-      await Promise.all([first, second])
-      expect(joined).eql(true)
-      expect(handler).to.have.been.called.once
-    })
-
-    it("a failed close can be repeated", async () => {
-      const consumer = createConsumer()
-      let attempts = 0
-      consumer.setCloseHandler(async () => {
-        if (attempts++ === 0) throw new Error("unsubscribe failed")
-        await consumer.closeInternal()
-      })
-
-      await consumer.close().then(
-        () => expect.fail("expected the close to fail"),
-        (e: Error) => expect(e.message).eql("unsubscribe failed")
-      )
-      await consumer.close()
-
-      expect(attempts).eql(2)
+      expect(onClosed).to.have.been.called.once
       expect(connection.refCount).eql(0)
     })
   })
