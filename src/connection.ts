@@ -36,6 +36,7 @@ import {
   DEFAULT_SSL_CONFIG,
   DEFAULT_UNLIMITED_FRAME_MAX,
   REQUIRED_MANAGEMENT_VERSION,
+  ResponseCode,
   isString,
   removeFrom,
 } from "./util"
@@ -60,6 +61,8 @@ import { MetadataUpdateResponse } from "./responses/metadata_update_response"
 import { MetadataInfo } from "./responses/raw_response"
 import { IdAllocator } from "./id_allocator"
 import { StreamResponseError } from "./stream_response_error"
+import { UnsubscribeRequest } from "./requests/unsubscribe_request"
+import { UnsubscribeResponse } from "./responses/unsubscribe_response"
 
 /**
  * Callback invoked when a connection closes
@@ -706,6 +709,25 @@ export class Connection {
     }
     this.logger.debug(`Query Offset response: ${res.ok} with params: '${inspect(params)}'`)
     return res.offsetValue
+  }
+
+  /**
+   * Remove a subscription from the server. A subscription that is already gone (e.g. its stream was deleted)
+   * counts as removed.
+   *
+   * @param subscriptionId - The consumer id used when subscribing
+   * @throws {StreamResponseError} If the server returns any other error code
+   */
+  public async unsubscribe(subscriptionId: number): Promise<void> {
+    const res = await this.sendAndWait<UnsubscribeResponse>(new UnsubscribeRequest(subscriptionId))
+    const alreadyGone =
+      res.code === ResponseCode.SubscriptionIdDoesNotExist || res.code === ResponseCode.StreamDoesNotExist
+    if (!res.ok && !alreadyGone) {
+      throw new StreamResponseError(
+        `Unsubscribe command returned error with code ${res.code} - ${errorMessageOf(res.code)}`,
+        res.code
+      )
+    }
   }
 
   public incrRefCount() {
