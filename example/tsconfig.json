@@ -17,6 +17,7 @@
     "./*.js",
     "src/autoreconnect_example.js",
     "src/cluster_example.js",
+    "src/superstream_autoconnect_example.js",
     "src/superstream_example.js",
     "src/superstream_routingkey_example.js",
     "src/superstream_routing_cache_example.js"

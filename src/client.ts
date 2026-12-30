@@ -40,7 +40,7 @@ import { RouteResponse } from "./responses/route_response"
 import { StreamStatsResponse } from "./responses/stream_stats_response"
 import { SubscribeResponse } from "./responses/subscribe_response"
 import { SuperConsumer, SuperStreamConsumer, SuperStreamConsumerFunc } from "./super_stream_consumer"
-import { MessageKeyExtractorFunction, SuperPublisher, SuperStreamPublisher } from "./super_stream_publisher"
+import { MessageKeyExtractorFunction, SuperStreamPublisher } from "./super_stream_publisher"
 import { DEFAULT_FRAME_MAX, REQUIRED_MANAGEMENT_VERSION, sample, wait } from "./util"
 import { ConsumerCreditPolicy, CreditRequestWrapper, defaultCreditPolicy } from "./consumer_credit_policy"
 import { PublishConfirmResponse } from "./responses/publish_confirm_response"
@@ -49,8 +49,9 @@ import { PublishErrorResponse } from "./responses/publish_error_response"
 /**
  * Callback invoked when a connection is closed
  * @param hadError - True if the connection closed due to an error
+ * @param connectionId - Id of the connection that closed; pass it to `Client.restart` to restart only that connection
  */
-export type ConnectionClosedListener = (hadError: boolean) => void
+export type ConnectionClosedListener = (hadError: boolean, connectionId: string) => void
 
 /**
  * Callback invoked when a publish is confirmed by the server
@@ -358,7 +359,7 @@ export class Client {
     )
     connection.registerForCloseConsumer(consumer.extendedId, params.stream, async () => {
       if (params.connectionClosedListener) {
-        params.connectionClosedListener(false)
+        params.connectionClosedListener(false, connection.connectionId)
       }
       await consumer.close()
     })
@@ -395,6 +396,7 @@ export class Client {
       creditPolicy,
       filter,
       consumerUpdateListener,
+      connectionClosedListener,
     }: DeclareSuperStreamConsumerParams,
     handle: SuperStreamConsumerFunc
   ): Promise<SuperConsumer> {
@@ -408,6 +410,7 @@ export class Client {
       creditPolicy,
       filter,
       consumerUpdateListener,
+      connectionClosedListener,
     })
   }
 
@@ -431,9 +434,10 @@ export class Client {
       filter,
       routingCacheSize,
       routingCache,
+      connectionClosedListener,
     }: DeclareSuperStreamPublisherParams,
     keyExtractor?: MessageKeyExtractorFunction
-  ): Promise<SuperPublisher> {
+  ): Promise<SuperStreamPublisher> {
     return SuperStreamPublisher.create({
       locator: this,
       superStream: superStream,
@@ -443,6 +447,7 @@ export class Client {
       filter,
       routingCacheSize,
       routingCache,
+      connectionClosedListener,
     })
   }
 
@@ -600,18 +605,21 @@ export class Client {
   /**
    * Restart the client after a connection failure
    *
-   * This method re-establishes all connections (locator, publishers, and consumers)
-   * and re-declares all publishers and consumers. Useful for automatic reconnection
-   * after network failures.
+   * This method re-establishes connections (locator, publishers, and consumers)
+   * and re-declares the publishers and consumers that live on them. Useful for automatic
+   * reconnection after network failures.
    *
-   * @returns A promise that resolves when all connections are restarted
+   * @param connectionIds - Restart only the connections with these ids (as reported by the
+   * `connection_closed` listener) and the publishers/consumers on them. Healthy connections are left
+   * untouched. When omitted, every connection is restarted. Unknown ids are ignored.
+   * @returns A promise that resolves when the connections are restarted
    * @example
    * ```typescript
    * const client = await connect({
    *   // ...connection params
    *   listeners: {
-   *     connection_closed: (hadError) => {
-   *       client.restart()
+   *     connection_closed: (hadError, connectionId) => {
+   *       client.restart([connectionId])
    *         .then(() => console.log('Reconnected'))
    *         .catch(err => console.error('Reconnection failed', err));
    *     }
@@ -619,30 +627,46 @@ export class Client {
    * });
    * ```
    */
-  public async restart() {
-    this.logger.info(`Restarting client connection ${this.locatorConnection.connectionId}`)
-    const uniqueConnectionIds = new Set<string>()
-    uniqueConnectionIds.add(this.locatorConnection.connectionId)
+  public async restart(connectionIds?: Iterable<string>) {
+    const only = connectionIds ? new Set(connectionIds) : undefined
+    const shouldRestart = (connectionId: string) => !only || only.has(connectionId)
+
+    const selectedConsumers = () => [...this.consumers.values()].filter((c) => shouldRestart(c.connection.connectionId))
+    const selectedPublishers = () =>
+      [...this.publishers.values()].filter((p) => shouldRestart(p.connection.connectionId))
+    const restartLocator = shouldRestart(this.locatorConnection.connectionId)
+    if (!restartLocator && selectedConsumers().length === 0 && selectedPublishers().length === 0) {
+      return
+    }
+
+    const restartedConnectionIds = new Set<string>()
 
     await wait(5000)
-    await this.locatorConnection.restart()
+    // collected after the wait: consumers and publishers can be declared or removed while waiting
+    const consumers = selectedConsumers()
+    const publishers = selectedPublishers()
+    if (restartLocator) {
+      this.logger.info(`Restarting client connection ${this.locatorConnection.connectionId}`)
+      await this.locatorConnection.restart()
+      restartedConnectionIds.add(this.locatorConnection.connectionId)
+    }
 
-    for (const { consumer, connection, params } of this.consumers.values()) {
-      if (!uniqueConnectionIds.has(connection.connectionId)) {
+    for (const { consumer, connection, params } of consumers) {
+      if (!restartedConnectionIds.has(connection.connectionId)) {
         this.logger.info(`Restarting consumer connection ${connection.connectionId}`)
         await connection.restart()
       }
-      uniqueConnectionIds.add(connection.connectionId)
+      restartedConnectionIds.add(connection.connectionId)
       const consumerParams = { ...params, offset: Offset.offset(consumer.getOffset()) }
       await this.declareConsumerOnConnection(consumerParams, consumer.consumerId, connection)
     }
 
-    for (const { publisher, connection, params, filter } of this.publishers.values()) {
-      if (!uniqueConnectionIds.has(connection.connectionId)) {
+    for (const { publisher, connection, params, filter } of publishers) {
+      if (!restartedConnectionIds.has(connection.connectionId)) {
         this.logger.info(`Restarting publisher connection ${connection.connectionId}`)
         await connection.restart()
       }
-      uniqueConnectionIds.add(connection.connectionId)
+      restartedConnectionIds.add(connection.connectionId)
       await this.declarePublisherOnConnection(params, publisher.publisherId, connection, filter)
     }
   }
@@ -1085,6 +1109,12 @@ export interface DeclareSuperStreamPublisherParams {
    * Overrides the built-in LRU cache and `routingCacheSize`.
    */
   routingCache?: SimpleStringCache
+
+  /**
+   * Called when the connection of a partition publisher closes unexpectedly.
+   * Partition publishers use their own connections, so the client-level `connection_closed` listener does not cover them.
+   */
+  connectionClosedListener?: ConnectionClosedListener
 }
 
 /**
@@ -1126,6 +1156,11 @@ export interface DeclareSuperStreamConsumerParams {
   creditPolicy?: ConsumerCreditPolicy
   filter?: ConsumerFilter
   consumerUpdateListener?: ConsumerUpdateListener
+  /**
+   * Called when the connection of a partition consumer closes unexpectedly.
+   * Partition consumers use their own connections, so the client-level `connection_closed` listener does not cover them.
+   */
+  connectionClosedListener?: ConnectionClosedListener
 }
 
 export interface SubscribeParams {
@@ -1197,7 +1232,7 @@ export interface QueryPartitionsParams {
  *   password: 'guest',
  *   vhost: '/',
  *   listeners: {
- *     connection_closed: (hadError) => {
+ *     connection_closed: (hadError, connId) => {
  *       console.log('Connection closed', hadError);
  *     },
  *     publish_confirm: (confirm, connId) => {

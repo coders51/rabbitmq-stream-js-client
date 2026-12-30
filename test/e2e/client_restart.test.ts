@@ -1,4 +1,5 @@
-import { expect } from "chai"
+import { use as chaiUse, expect, spy } from "chai"
+import spies from "chai-spies"
 import { Client, Offset } from "../../src"
 import { createClient, createStreamName } from "../support/fake_data"
 import { Rabbit } from "../support/rabbit"
@@ -6,15 +7,28 @@ import { eventually, username, password } from "../support/util"
 import { Consumer } from "../../src/consumer"
 import { Message, Publisher } from "../../src/publisher"
 import { randomUUID } from "crypto"
+import { Socket } from "net"
+
+type ConnectionInternals = { connectionId: string; socket: Socket }
+type ClientInternals = { locatorConnection: ConnectionInternals }
+type ConsumerInternals = { connection: ConnectionInternals }
+type RedeclareInternals = { declareConsumerOnConnection: () => void; declarePublisherOnConnection: () => void }
+
+const locatorOf = (client: Client) => (client as unknown as ClientInternals).locatorConnection
+const connectionOf = (consumer: Consumer) => (consumer as unknown as ConsumerInternals).connection
+
+chaiUse(spies)
 
 describe("restart connections", () => {
   const rabbit = new Rabbit(username, password)
   let streamName: string
+  let otherStream: string | undefined
   let client: Client
 
   beforeEach(async () => {
     client = await createClient(username, password)
     streamName = createStreamName()
+    otherStream = undefined
     await rabbit.createStream(streamName)
   })
 
@@ -22,6 +36,7 @@ describe("restart connections", () => {
     try {
       await client.close()
       await rabbit.deleteStream(streamName)
+      if (otherStream) await rabbit.deleteStream(otherStream)
       await rabbit.closeAllConnections()
       await rabbit.deleteAllQueues({ match: /my-stream-/ })
     } catch (e) {}
@@ -39,6 +54,98 @@ describe("restart connections", () => {
       expect(oldConnectionInfo.localPort).not.eql(connectionInfo.localPort)
     })
   }).timeout(10000)
+
+  it("restarting a live connection destroys the previous socket instead of leaking it", async () => {
+    const consumer = await client.declareConsumer({ stream: streamName, offset: Offset.first() }, () => undefined)
+    const locatorSocket = locatorOf(client).socket
+    const consumerSocket = connectionOf(consumer).socket
+    expect(locatorSocket.destroyed).eql(false)
+    expect(consumerSocket.destroyed).eql(false)
+
+    await client.restart()
+
+    expect(locatorSocket.destroyed).eql(true)
+    expect(consumerSocket.destroyed).eql(true)
+    expect(locatorOf(client).socket).not.eql(locatorSocket)
+  }).timeout(10000)
+
+  it("restarting by connection id only restarts that connection and its consumers", async () => {
+    otherStream = createStreamName()
+    await rabbit.createStream(otherStream)
+    const messages1: string[] = []
+    const messages2: string[] = []
+    const consumer1 = await client.declareConsumer({ stream: streamName, offset: Offset.next() }, (m) => {
+      messages1.push(m.content.toString())
+    })
+    const consumer2 = await client.declareConsumer({ stream: otherStream, offset: Offset.next() }, (m) => {
+      messages2.push(m.content.toString())
+    })
+    const connection1 = connectionOf(consumer1)
+    const connection2 = connectionOf(consumer2)
+    expect(connection1.connectionId).not.eql(connection2.connectionId)
+    const locatorSocket = locatorOf(client).socket
+    const socket1 = connection1.socket
+    const socket2 = connection2.socket
+
+    await client.restart([connection1.connectionId])
+
+    expect(socket1.destroyed).eql(true)
+    expect(connection1.socket).not.eql(socket1)
+    expect(socket2.destroyed).eql(false)
+    expect(connection2.socket).eql(socket2)
+    expect(locatorSocket.destroyed).eql(false)
+
+    // both consumers still receive messages
+    const publisher1 = await client.declarePublisher({ stream: streamName })
+    const publisher2 = await client.declarePublisher({ stream: otherStream })
+    await publisher1.send(Buffer.from("one"))
+    await publisher2.send(Buffer.from("two"))
+    await eventually(() => {
+      expect(messages1).eql(["one"])
+      expect(messages2).eql(["two"])
+    })
+  }).timeout(20000)
+
+  it("restarting with an unknown connection id does nothing", async () => {
+    const locatorSocket = locatorOf(client).socket
+
+    await client.restart(["no-such-connection"])
+
+    expect(locatorOf(client).socket).eql(locatorSocket)
+    expect(locatorSocket.destroyed).eql(false)
+  }).timeout(10000)
+
+  it("does not redeclare what was removed during the wait", async () => {
+    const consumer = await client.declareConsumer({ stream: streamName, offset: Offset.next() }, () => undefined)
+    const publisher = await client.declarePublisher({ stream: streamName })
+    const internals = client as unknown as RedeclareInternals
+    const consumerRedeclarations = spy.on(internals, "declareConsumerOnConnection")
+    const publisherRedeclarations = spy.on(internals, "declarePublisherOnConnection")
+
+    const restarting = client.restart()
+    await consumer.close()
+    await client.deletePublisher(publisher.extendedId)
+    await restarting
+
+    expect(consumerRedeclarations).to.have.been.called.exactly(0)
+    expect(publisherRedeclarations).to.have.been.called.exactly(0)
+  }).timeout(10000)
+
+  it("restores a consumer declared during the wait", async () => {
+    const received: string[] = []
+    // shares its connection with the consumer declared during the wait
+    await client.declareConsumer({ stream: streamName, offset: Offset.next() }, () => undefined)
+
+    const restarting = client.restart()
+    await client.declareConsumer({ stream: streamName, offset: Offset.next() }, (m) => {
+      received.push(m.content.toString())
+    })
+    await restarting
+
+    const publisher = await client.declarePublisher({ stream: streamName })
+    await publisher.send(Buffer.from("after restart"))
+    await eventually(() => expect(received).eql(["after restart"]))
+  }).timeout(20000)
 
   it("client with publishers and consumers, socket connections are reestablished", async () => {
     const clientOldConnectionInfo = client.getConnectionInfo()
