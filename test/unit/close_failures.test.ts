@@ -104,6 +104,22 @@ describe("Close failures", () => {
       expect(onClosed).to.have.been.called.once
       expect(connection.refCount).eql(0)
     })
+
+    it("consumer close called while closing resolves only once the first close has finished", async () => {
+      let finishUnsubscribe!: () => void
+      sandbox.on(connection, "unsubscribe", () => new Promise<void>((resolve) => (finishUnsubscribe = resolve)))
+      const consumer = createConsumer()
+      const first = consumer.close()
+
+      let joined = false
+      const second = consumer.close().then(() => (joined = true))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(joined).eql(false)
+
+      finishUnsubscribe()
+      await Promise.all([first, second])
+      expect(connection.refCount).eql(0)
+    })
   })
 
   describe("automaticClose", () => {

@@ -41,7 +41,8 @@ export const computeExtendedConsumerId = (consumerId: number, connectionId: stri
 export interface Consumer {
   /**
    * Close the consumer: unsubscribe it from the stream, remove it from the client and release its connection.
-   * It always completes, even if the server cannot be reached; calling it again has no further effect.
+   * It always completes, even if the server cannot be reached; calling it again has no further effect,
+   * and a call made while it is closing resolves only once that close has finished.
    */
   close(): Promise<void>
 
@@ -132,6 +133,7 @@ export class StreamConsumer implements Consumer {
   private creditsHandler: ConsumerCreditPolicy
   private consumerHandle: ConsumerFunc
   private closed: boolean
+  private closing?: Promise<void>
   private onClosed?: (consumer: StreamConsumer) => void
   private logger: Logger
   private singleActive: boolean = false
@@ -171,8 +173,14 @@ export class StreamConsumer implements Consumer {
   }
 
   // Like the .NET client: a failed unsubscribe is logged and the consumer is closed anyway
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    if (this.closed) return Promise.resolve()
+    this.closing = this.unsubscribeAndRelease()
+    return this.closing
+  }
+
+  private async unsubscribeAndRelease(): Promise<void> {
     this.closed = true // from now on, deliveries for this consumer are ignored
     try {
       await this.connection.unsubscribe(this.consumerId)
