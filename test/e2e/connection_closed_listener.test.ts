@@ -1,10 +1,13 @@
-import { expect, spy } from "chai"
+import { use as chaiUse, expect, spy } from "chai"
+import spies from "chai-spies"
 import { Client } from "../../src"
 import { createClient, createStreamName } from "../support/fake_data"
 import { Rabbit } from "../support/rabbit"
 import { username, password, eventually, always } from "../support/util"
 import { randomUUID } from "crypto"
 import { Offset } from "../../src/requests/subscribe_request"
+
+chaiUse(spies)
 
 describe("connection closed callback", () => {
   let client: Client | undefined = undefined
@@ -279,6 +282,15 @@ describe("connection closed callback", () => {
       }, 5000)
       await client.restart()
       await publisher.send(Buffer.from("after"), {})
+
+      // send resolves before the message reaches the broker: read it back to know it was published
+      const received: string[] = []
+      await client.declareSuperStreamConsumer({ superStream: superStreamName, offset: Offset.first() }, (msg) => {
+        received.push(msg.content.toString())
+      })
+      await eventually(() => {
+        expect(received).to.include("after")
+      }, 5000)
     }).timeout(30000)
 
     it("is not invoked on a super stream consumer when the client closes it", async () => {
