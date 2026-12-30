@@ -39,6 +39,7 @@ let consumer = undefined
 const superStreamName = `example-${randomUUID()}`
 const received = new Set()
 const restarting = new Set()
+let stopping = false
 /*
   outbox: messages waiting to be sent, and messages sent but not yet confirmed.
   Publishing ids are per partition publisher, so a sent message is identified by connection id + publisher id + publishing id.
@@ -76,24 +77,30 @@ async function triggerConnectionIssue() {
 }
 
 /*
-  Restart only the connection that closed.
-  The listener can be invoked more than once for the same connection (e.g. once per consumer living on it),
-  so concurrent restarts of the same connection id are skipped.
+  Restart only the connection that closed, retrying with an exponential backoff until it succeeds or the example stops.
+  The listener can be invoked more than once for the same connection (e.g. once per consumer living on it, or when the
+  new socket closes during a restart), so there is only one retry loop per connection id.
 */
-function restartConnection(hadError, connectionId) {
+async function restartConnection(hadError, connectionId) {
   logger.info(`Connection ${connectionId} closed (hadError: ${hadError})`)
   callbackCalled++
   if (callbackCalled > 100) {
     process.exit(0)
   }
+  requeueUnconfirmed(connectionId)
   if (restarting.has(connectionId)) return
   restarting.add(connectionId)
-  requeueUnconfirmed(connectionId)
-  client
-    .restart([connectionId])
-    .then(() => logger.info(`Connection ${connectionId} restarted!`))
-    .catch((reason) => logger.warn(`Could not restart connection ${connectionId}: ${inspect(reason)}`))
-    .finally(() => restarting.delete(connectionId))
+  for (let delay = 1000; !stopping; delay = Math.min(delay * 2, 30000)) {
+    try {
+      await client.restart([connectionId])
+      logger.info(`Connection ${connectionId} restarted!`)
+      break
+    } catch (reason) {
+      logger.warn(`Could not restart connection ${connectionId}, retrying in ${delay}ms: ${inspect(reason)}`)
+      await sleep(delay)
+    }
+  }
+  restarting.delete(connectionId)
 }
 
 /*
@@ -183,6 +190,7 @@ function triggerConnectionIssues() {
       if (restartCount >= 1000) {
         try {
           logger.info("Terminating...")
+          stopping = true
           if (client) await client.close()
           res(true)
           return

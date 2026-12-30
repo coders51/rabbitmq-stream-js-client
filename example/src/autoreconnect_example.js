@@ -38,7 +38,9 @@ const publishingId = 1n
 let restartCount = 0
 let published = 0
 let confirmed = 0
-let callbackCalled = 0
+let restarting = false
+let closedAgain = false
+let stopping = false
 const logger = {
   debug: (msg) => {
     return
@@ -134,6 +136,7 @@ async function triggerConnectionIssues() {
       if (restartCount >= 1000) {
         try {
           logger.info("Terminating...")
+          stopping = true
           if (client) await client.close()
           res(true)
           return
@@ -222,29 +225,39 @@ async function setupConsumer(conClient) {
 }
 
 /*
+  Restart the client, retrying with an exponential backoff until it succeeds or the example stops.
+  There is only one retry loop: a close event received while it runs makes it restart once more.
+*/
+async function restartClient() {
+  logger.info(`In connection closed event...`)
+  closedAgain = true
+  if (restarting) return
+  restarting = true
+  for (let delay = 1000; !stopping; delay = Math.min(delay * 2, 30000)) {
+    closedAgain = false
+    try {
+      await client.restart()
+      if (!closedAgain) {
+        logger.info(`Connections restarted!`)
+        break
+      }
+    } catch (reason) {
+      logger.warn(`Could not reconnect to Rabbit, retrying in ${delay}ms: ${inspect(reason)}`)
+      await sleep(delay)
+    }
+  }
+  restarting = false
+}
+
+/*
   setup of a client instance, a producer and a consumer. 
   The core of the example is represented by the implementation of the 
-  `connection_closed` callback, in which the `client.restart()` method is called. 
+  `connection_closed` callback (`restartClient`), in which the `client.restart()` method is called. 
   This triggers the reset of all TCP sockets involved, for all producers and consumers,
    as well as for the TCP socket used by the client itself.
 */
 async function setup() {
   try {
-    const connectionClosedCallback = () => {
-      logger.info(`In connection closed event...`)
-      callbackCalled++
-      if (callbackCalled > 10) {
-        process.exit(0)
-      }
-      client
-        .restart()
-        .then(() => {
-          logger.info(`Connections restarted!`)
-        })
-        .catch((reason) => {
-          logger.warn(`Could not reconnect to Rabbit! ${reason}`)
-        })
-    }
     const firstNode = getNodesFromEnv()[0]
     logger.info(`Now invoking rabbit.connect on ${inspect(firstNode)}`)
     client = await rabbit.connect(
@@ -253,7 +266,7 @@ async function setup() {
         port: firstNode.port,
         username: rabbitUser,
         password: rabbitPassword,
-        listeners: { connection_closed: connectionClosedCallback },
+        listeners: { connection_closed: restartClient },
         vhost: "/",
         heartbeat: 0,
       },
