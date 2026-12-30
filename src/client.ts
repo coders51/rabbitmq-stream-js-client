@@ -631,16 +631,20 @@ export class Client {
     const only = connectionIds ? new Set(connectionIds) : undefined
     const shouldRestart = (connectionId: string) => !only || only.has(connectionId)
 
-    const consumers = [...this.consumers.values()].filter(({ connection }) => shouldRestart(connection.connectionId))
-    const publishers = [...this.publishers.values()].filter(({ connection }) => shouldRestart(connection.connectionId))
+    const selectedConsumers = () => [...this.consumers.values()].filter((c) => shouldRestart(c.connection.connectionId))
+    const selectedPublishers = () =>
+      [...this.publishers.values()].filter((p) => shouldRestart(p.connection.connectionId))
     const restartLocator = shouldRestart(this.locatorConnection.connectionId)
-    if (!restartLocator && consumers.length === 0 && publishers.length === 0) {
+    if (!restartLocator && selectedConsumers().length === 0 && selectedPublishers().length === 0) {
       return
     }
 
     const restartedConnectionIds = new Set<string>()
 
     await wait(5000)
+    // collected after the wait: consumers and publishers can be declared or removed while waiting
+    const consumers = selectedConsumers()
+    const publishers = selectedPublishers()
     if (restartLocator) {
       this.logger.info(`Restarting client connection ${this.locatorConnection.connectionId}`)
       await this.locatorConnection.restart()

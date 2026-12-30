@@ -1,4 +1,5 @@
-import { expect } from "chai"
+import { use as chaiUse, expect, spy } from "chai"
+import spies from "chai-spies"
 import { Client, Offset } from "../../src"
 import { createClient, createStreamName } from "../support/fake_data"
 import { Rabbit } from "../support/rabbit"
@@ -11,9 +12,12 @@ import { Socket } from "net"
 type ConnectionInternals = { connectionId: string; socket: Socket }
 type ClientInternals = { locatorConnection: ConnectionInternals }
 type ConsumerInternals = { connection: ConnectionInternals }
+type RedeclareInternals = { declareConsumerOnConnection: () => void; declarePublisherOnConnection: () => void }
 
 const locatorOf = (client: Client) => (client as unknown as ClientInternals).locatorConnection
 const connectionOf = (consumer: Consumer) => (consumer as unknown as ConsumerInternals).connection
+
+chaiUse(spies)
 
 describe("restart connections", () => {
   const rabbit = new Rabbit(username, password)
@@ -110,6 +114,38 @@ describe("restart connections", () => {
     expect(locatorOf(client).socket).eql(locatorSocket)
     expect(locatorSocket.destroyed).eql(false)
   }).timeout(10000)
+
+  it("does not redeclare what was removed during the wait", async () => {
+    const consumer = await client.declareConsumer({ stream: streamName, offset: Offset.next() }, () => undefined)
+    const publisher = await client.declarePublisher({ stream: streamName })
+    const internals = client as unknown as RedeclareInternals
+    const consumerRedeclarations = spy.on(internals, "declareConsumerOnConnection")
+    const publisherRedeclarations = spy.on(internals, "declarePublisherOnConnection")
+
+    const restarting = client.restart()
+    await consumer.close()
+    await client.deletePublisher(publisher.extendedId)
+    await restarting
+
+    expect(consumerRedeclarations).to.have.been.called.exactly(0)
+    expect(publisherRedeclarations).to.have.been.called.exactly(0)
+  }).timeout(10000)
+
+  it("restores a consumer declared during the wait", async () => {
+    const received: string[] = []
+    // shares its connection with the consumer declared during the wait
+    await client.declareConsumer({ stream: streamName, offset: Offset.next() }, () => undefined)
+
+    const restarting = client.restart()
+    await client.declareConsumer({ stream: streamName, offset: Offset.next() }, (m) => {
+      received.push(m.content.toString())
+    })
+    await restarting
+
+    const publisher = await client.declarePublisher({ stream: streamName })
+    await publisher.send(Buffer.from("after restart"))
+    await eventually(() => expect(received).eql(["after restart"]))
+  }).timeout(20000)
 
   it("client with publishers and consumers, socket connections are reestablished", async () => {
     const clientOldConnectionInfo = client.getConnectionInfo()
